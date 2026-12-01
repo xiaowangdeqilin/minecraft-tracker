@@ -44,11 +44,11 @@ h1 .cube { width: 28px; height: 28px; background: linear-gradient(135deg, var(--
 .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 12px 0; position: sticky; top: 0; background: var(--bg); padding: 10px 0; z-index: 5; }
 .chip { padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; color: var(--muted); font-size: 13px; user-select: none; transition: all .15s; }
 .chip:hover { color: var(--text); }
-.chip.active { color: #fff; border-color: transparent; }
+.chip.active { color: #fff; border-color: transparent; background: var(--accent); }
+.chip[data-type="all"].active { background: var(--text); color: var(--panel); }
 .chip[data-type="release"].active { background: var(--release); }
 .chip[data-type="snapshot"].active { background: var(--snapshot); }
 .chip[data-type="april_fools"].active { background: var(--april); }
-.chip[data-type="old_beta"].active, .chip[data-type="old_alpha"].active { background: var(--old); color: #111; }
 .search { flex: 1; min-width: 200px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; color: var(--text); outline: none; }
 .search:focus { border-color: var(--accent); }
 
@@ -108,6 +108,9 @@ dialog::backdrop { background: rgba(0,0,0,.55); }
 footer { margin-top: 40px; color: var(--muted); font-size: 12px; text-align: center; }
 .notice { background: rgba(217,165,63,.08); border: 1px solid rgba(217,165,63,.4); border-radius: 10px; padding: 10px 14px; font-size: 13px; color: #b5811f; margin: 14px 0; }
 html[data-theme="dark"] .notice { color: #e8cf9a; }
+.rangebar { background: rgba(79,140,255,.08); border: 1px solid rgba(79,140,255,.35); border-radius: 10px; padding: 10px 14px; font-size: 13px; color: var(--accent); margin: 14px 0; }
+.rangebar b { color: var(--text); }
+.rangebar a { color: var(--text); }
 /* 文件内容查看器 */
 .fmeta { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 13px; margin-bottom: 10px; }
 .fmeta b { color: var(--text); font-variant-numeric: tabular-nums; }
@@ -144,6 +147,8 @@ mark { background: var(--gold); color: #111; border-radius: 2px; }
 
   <div class="notice">⚖️ 合理使用声明：本站不存储、不分发任何 Minecraft 游戏文件。文件清单与少量可读文本（JSON / 语言文件 / 配置）仅用于版本对比学习研究。Minecraft 版权归 Mojang Studios 所有。</div>
 
+  <div class="rangebar" id="rangebar">📅 版本列表仅展示<b>最近 1 年</b>内的正式版 / 快照（并始终保留全部愚人节版本）。全部历史版本的数据（拆包清单、文本内容）仍完整保存在仓库中，可供后续分析使用。</div>
+
   <div class="stats" id="stats"></div>
 
   <div class="toolbar">
@@ -151,8 +156,6 @@ mark { background: var(--gold); color: #111; border-radius: 2px; }
     <div class="chip" data-type="release">正式版</div>
     <div class="chip" data-type="snapshot">快照</div>
     <div class="chip" data-type="april_fools">愚人节</div>
-    <div class="chip" data-type="old_beta">旧测试版</div>
-    <div class="chip" data-type="old_alpha">旧预览版</div>
     <input class="search" id="search" placeholder="搜索版本 ID…（如 1.21、25w、potato）">
   </div>
 
@@ -200,6 +203,10 @@ const TYPE_ZH = { release:"正式版", snapshot:"快照", april_fools:"愚人节
 const listCache = {};    // url -> listing（客户端与服务端清单都存这里）
 const contentCache = {}; // url -> contents json
 let INDEX = null, filtered = [], selection = new Set(), currentFilter = "all";
+let VIEW = [];               // 页面展示范围：近 1 年的 release/snapshot + 全部 april_fools（全量数据仍在 INDEX.versions / 仓库）
+const SHOW_TYPES = new Set(["release", "snapshot", "april_fools"]);
+const WINDOW_DAYS = 365;
+let RANGE_INFO = null;       // { cutoff, shown, total } 供说明栏使用
 let pageSize = localStorage.getItem("mc-page-size") || "50";   // 每页条数，"all" = 全部
 let page = 1;
 const viewSide = {};          // 查看对话框中每个版本当前的端
@@ -245,16 +252,33 @@ const loadContents = (id, side = "client") => fetchGz(
 async function loadIndex() {
   const res = await fetch("data/index.json", { cache: "no-store" });
   INDEX = await res.json();
-  renderStats(); applyFilter();
+  buildView();
+  renderRangeBar(); renderStats(); applyFilter();
+}
+
+// 用数据生成时间（而非访问者系统时钟）作为"现在"，保证所有人看到一致的范围
+function buildView() {
+  const now = INDEX.generatedAt ? new Date(INDEX.generatedAt) : new Date();
+  const cutoff = new Date(now.getTime() - WINDOW_DAYS * 86400000);
+  VIEW = INDEX.versions.filter(v =>
+    SHOW_TYPES.has(v.type) &&
+    (v.type === "april_fools" || (v.releaseTime && new Date(v.releaseTime) >= cutoff)));
+  RANGE_INFO = { cutoff: cutoff.toISOString().slice(0, 10), shown: VIEW.length, total: INDEX.versions.length };
+}
+
+function renderRangeBar() {
+  const r = RANGE_INFO;
+  $("#rangebar").innerHTML = `📅 版本列表仅展示<b>最近 1 年</b>（${r.cutoff} 起）内的正式版 / 快照，并始终保留全部愚人节版本：<b>${r.shown}</b> 个。` +
+    `全量 <b>${r.total}</b> 个历史版本的数据（拆包清单 / 文本内容）仍完整保存在 <a href="https://github.com/xiaowangdeqilin/minecraft-tracker/tree/main/data" target="_blank">仓库 data 目录 ↗</a>，可供后续分析使用。`;
 }
 
 function renderStats() {
-  const t = x => INDEX.versions.filter(v => v.type === x).length;
-  const tracked = INDEX.versions.filter(v => v.tracked).length;
-  const withContent = INDEX.versions.filter(v => v.contents).length;
-  const serverTracked = INDEX.versions.filter(v => v.server).length;
+  const t = x => VIEW.filter(v => v.type === x).length;
+  const tracked = VIEW.filter(v => v.tracked).length;
+  const withContent = VIEW.filter(v => v.contents).length;
+  const serverTracked = VIEW.filter(v => v.server).length;
   $("#stats").innerHTML = `
-    <div class="stat"><b>${INDEX.count}</b><span>版本总数</span></div>
+    <div class="stat"><b>${VIEW.length}</b><span>近一年版本</span></div>
     <div class="stat"><b>${t("release")}</b><span>正式版</span></div>
     <div class="stat"><b>${t("snapshot")}</b><span>快照</span></div>
     <div class="stat"><b>${t("april_fools")}</b><span>愚人节快照</span></div>
@@ -263,7 +287,7 @@ function renderStats() {
     <div class="stat"><b>${withContent}</b><span>可查看文件内容</span></div>
     <div class="stat"><b>${esc(INDEX.latest.release)}</b><span>最新正式版</span></div>
     <div class="stat"><b>${esc(INDEX.latest.snapshot)}</b><span>最新快照</span></div>
-    <div class="stat"><b>${fmtTime(INDEX.generatedAt)}</b><span>数据更新时间 (UTC)</span></div>`;
+    <div class="stat"><b>${INDEX.count}</b><span>仓库全量版本</span></div>`;
 }
 
 /* ---------- 分页 ---------- */
@@ -326,7 +350,7 @@ function renderTable() {
 
 function applyFilter() {
   const query = $("#search").value.trim().toLowerCase();
-  filtered = INDEX.versions.filter(v =>
+  filtered = VIEW.filter(v =>
     (currentFilter === "all" || v.type === currentFilter) &&
     (!query || v.id.toLowerCase().includes(query)));
   if (page > totalPages()) page = 1;
