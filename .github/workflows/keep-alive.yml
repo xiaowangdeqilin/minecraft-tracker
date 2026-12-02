@@ -1,0 +1,87 @@
+name: 保持仓库活跃（keep-alive）
+
+on:
+  schedule:
+    # 每天 UTC 03:17 检查一次；仅当仓库连续 45 天无任何提交时才自动提交
+    # 避开整点可减少 GitHub 调度高峰的延迟；45 天阈值确保远低于 60 天禁用线
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "keep-alive"
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    name: 检查活跃度并按需保活提交
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 检查距最近一次提交的天数
+        id: check
+        run: |
+          LAST=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          AGE=$(( (NOW - LAST) / 86400 ))
+          echo "距最近一次提交已 $AGE 天（阈值 45 天）"
+          echo "age=$AGE" >> "$GITHUB_OUTPUT"
+          if [ "$AGE" -ge 45 ]; then
+            echo "should_commit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_commit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 更新活跃标记并提交
+        if: steps.check.outputs.should_commit == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 先同步远端最新提交，避免推送冲突
+          git fetch origin
+          git rebase origin/main || { git rebase --abort; exit 1; }
+
+          TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          cat > ACTIVITY.md <<EOF
+          # 仓库活跃度标记
+
+          本文件由 \`keep-alive\` 工作流自动维护：当仓库连续 **45 天**没有任何提交时，
+          工作流会更新本文件并自动提交一次，以确保仓库保持活跃、定时任务不被禁用。
+
+          - 最近一次自动保活时间（UTC）：\`$TS\`
+          - 检查频率：每天一次；距上次提交 ≥ 45 天则提交（实际间隔约 45–46 天）
+          - 手动触发：Actions 页选择「保持仓库活跃（keep-alive）」→ Run workflow
+
+          本文件会被下一次自动保活覆盖，无需手动编辑。
+          EOF
+
+          git add ACTIVITY.md
+          if git diff --cached --quiet; then
+            echo "内容无变化，跳过提交"
+          else
+            git commit -m "chore: 自动保活（$TS）"
+          fi
+
+          # 推送；若期间远端又有新提交，rebase 后重试
+          for i in 1 2 3; do
+            if git push; then break; fi
+            echo "push 失败，同步远端后重试（第 $i 次）"
+            git fetch origin
+            git rebase origin/main || { git rebase --abort; exit 1; }
+            sleep 5
+          done
+
+      - name: 写入运行结果摘要
+        run: |
+          AGE="${{ steps.check.outputs.age }}"
+          if [ "${{ steps.check.outputs.should_commit }}" = "true" ]; then
+            echo "### ♻️ 已执行一次自动保活提交" >> "$GITHUB_STEP_SUMMARY"
+            echo "距上一次提交 $AGE 天，已更新 ACTIVITY.md 并推送。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ✅ 仓库近期有提交，无需保活" >> "$GITHUB_STEP_SUMMARY"
+            echo "距上一次提交 $AGE 天，未达到 45 天阈值。" >> "$GITHUB_STEP_SUMMARY"
+          fi

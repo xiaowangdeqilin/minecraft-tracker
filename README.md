@@ -6,6 +6,7 @@
 
 - 站点地址：`https://xiaowangdeqilin.github.io/minecraft-tracker/`
 - 数据更新：GitHub Actions **每 6 小时**自动运行一次
+- 仓库保活：独立工作流每天检查，若连续 45 天无提交则自动提交一次（避免长期无活动导致定时任务被禁用）
 
 ## 功能
 
@@ -24,6 +25,7 @@
 | 亮色 / 暗色主题 | 右上角按钮切换，自动记忆偏好（并跟随系统偏好） |
 | 版本对比 | 选中恰好 2 个版本可查看**新增 / 移除 / 变更**的文件差异（客户端 / 服务端均可） |
 | 手动补拆 | 在 Actions 页手动触发工作流，填入版本 ID 可补拆任意历史版本；「全量回填」工作流可重新拆包全部版本 |
+| 仓库保活 | 独立工作流每天检查一次，连续 45 天无提交时更新 `ACTIVITY.md` 并自动提交，确保仓库活跃、定时任务不被禁用 |
 
 ## 合理使用原则（重要）
 
@@ -40,6 +42,7 @@ Minecraft 版权归 Mojang Studios / Microsoft 所有。本项目仅供学习研
 
 ```
 ├── index.html                     # GitHub Pages 前端（纯原生 JS，无构建步骤）
+├── ACTIVITY.md                    # 仓库活跃度标记（由 keep-alive 工作流自动更新）
 ├── scripts/
 │   └── fetch_versions.py          # 监测 + 拆包 + 文本内容提取脚本
 ├── data/
@@ -51,7 +54,8 @@ Minecraft 版权归 Mojang Studios / Microsoft 所有。本项目仅供学习研
 │   └── state.json                 # 状态：已知版本 / 拆包记录 / 内容收录记录
 └── .github/workflows/
     ├── monitor.yml                # 每 6 小时定时监测 + 部署 Pages
-    └── backfill_all.yml           # 手动触发的全量回填（拆包所有历史版本）
+    ├── backfill_all.yml           # 手动触发的全量回填（拆包所有历史版本）
+    └── keep-alive.yml             # 每天检查，每 45 天自动提交一次保活
 ```
 
 ## 环境变量（脚本可调）
