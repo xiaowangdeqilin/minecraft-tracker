@@ -49,6 +49,8 @@ h1 .cube { width: 28px; height: 28px; background: linear-gradient(135deg, var(--
 .chip[data-type="release"].active { background: var(--release); }
 .chip[data-type="snapshot"].active { background: var(--snapshot); }
 .chip[data-type="april_fools"].active { background: var(--april); }
+.chip[data-type="old_beta"].active, .chip[data-type="old_alpha"].active { background: var(--old); color: #111; }
+.tag-online { font-size: 11px; color: var(--accent); border: 1px dashed var(--accent); border-radius: 4px; padding: 0 6px; margin-left: 6px; }
 .search { flex: 1; min-width: 200px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; color: var(--text); outline: none; }
 .search:focus { border-color: var(--accent); }
 
@@ -156,6 +158,8 @@ mark { background: var(--gold); color: #111; border-radius: 2px; }
     <div class="chip" data-type="release">正式版</div>
     <div class="chip" data-type="snapshot">快照</div>
     <div class="chip" data-type="april_fools">愚人节</div>
+    <div class="chip" data-type="old_beta">旧测试版</div>
+    <div class="chip" data-type="old_alpha">旧预览版</div>
     <input class="search" id="search" placeholder="搜索版本 ID…（如 1.21、25w、potato）">
   </div>
 
@@ -203,10 +207,10 @@ const TYPE_ZH = { release:"正式版", snapshot:"快照", april_fools:"愚人节
 const listCache = {};    // url -> listing（客户端与服务端清单都存这里）
 const contentCache = {}; // url -> contents json
 let INDEX = null, filtered = [], selection = new Set(), currentFilter = "all";
-let VIEW = [];               // 页面展示范围：近 1 年的 release/snapshot + 全部 april_fools（全量数据仍在 INDEX.versions / 仓库）
-const SHOW_TYPES = new Set(["release", "snapshot", "april_fools"]);
+let VIEW = INDEX ? [] : [];  // 页面展示全部版本（旧版标记"无数据"，点击查看时浏览器在线下载）
 const WINDOW_DAYS = 365;
-let RANGE_INFO = null;       // { cutoff, shown, total } 供说明栏使用
+let RANGE_INFO = null;       // { cutoff, recent, total } 供说明栏使用
+let CUTOFF_MS = 0;           // 近一年的时间界线（毫秒）
 let pageSize = localStorage.getItem("mc-page-size") || "50";   // 每页条数，"all" = 全部
 let page = 1;
 const viewSide = {};          // 查看对话框中每个版本当前的端
@@ -244,10 +248,59 @@ async function fetchGz(url, cache) {
   }
   cache[url] = data; return data;
 }
-const loadListing = (id, side = "client") => fetchGz(
-  `data/versions/${encodeURIComponent(id)}${side === "server" ? ".server" : ""}.json.gz`, listCache);
-const loadContents = (id, side = "client") => fetchGz(
-  `data/contents/${encodeURIComponent(id)}${side === "server" ? ".server" : ""}.json.gz`, contentCache);
+// 智能路由：仓库有数据则秒开；标记"无数据"的版本则从 Mojang CDN 下载 jar 现场解包生成清单
+let dlProgress = null;  // 由 openDlg 设置的进度回调
+
+function listingCacheKey(id, side) {
+  return `data/versions/${encodeURIComponent(id)}${side === "server" ? ".server" : ""}.json.gz`;
+}
+
+async function loadListing(id, side = "client") {
+  const key = listingCacheKey(id, side);
+  if (listCache[key]) return listCache[key];
+  const v = INDEX.versions.find(x => x.id === id);
+  if (v && !isLocalData(v)) return await buildOnlineListing(id, side, v);
+  return await fetchGz(
+    `data/versions/${encodeURIComponent(id)}${side === "server" ? ".server" : ""}.json.gz`, listCache);
+}
+
+async function loadContents(id, side = "client") {
+  const v = INDEX.versions.find(x => x.id === id);
+  if (v && !isLocalData(v)) {
+    // 在线版本内容由 openFile 的 renderFromJar 从 jar 实时解出，这里返回空壳
+    return { files: {}, truncated: false, online: true };
+  }
+  return await fetchGz(
+    `data/contents/${encodeURIComponent(id)}${side === "server" ? ".server" : ""}.json.gz`, contentCache);
+}
+
+// 从 CDN 下载 jar 并现场构造与仓库清单同格式的对象，写入 listCache 供查看器/对比器复用
+async function buildOnlineListing(id, side, v) {
+  const key = listingCacheKey(id, side);
+  const jar = await getJar(id, side, (loaded, total) => {
+    if (dlProgress) dlProgress(id, side, loaded, total);
+  });
+  const vj = verJsonCache[id] || await getVersionJson(id);
+  const dl = (vj.downloads || {})[side === "server" ? "server" : "client"] || {};
+  const files = [];
+  let totalUncompressed = 0;
+  jar.zip.forEach((e, p) => {
+    if (e.uncompSize === 0 && p.endsWith("/")) return; // 跳过目录条目
+    totalUncompressed += e.uncompSize;
+    files.push({
+      p, s: e.uncompSize, c: e.crc.toString(16).padStart(8, "0"),
+      t: e.dt, x: 0,  // 在线版本不预标记内容，点击任意文件时实时从 jar 解出
+    });
+  });
+  const listing = {
+    id, type: v.type, releaseTime: v.releaseTime, online: true,
+    client: { size: dl.size || jar.u8.length, sha1: dl.sha1 || "" },
+    other: null,
+    fileCount: files.length, totalUncompressed, hasContents: false, files,
+  };
+  listCache[key] = listing;
+  return listing;
+}
 
 async function loadIndex() {
   const res = await fetch("data/index.json", { cache: "no-store" });
@@ -259,17 +312,24 @@ async function loadIndex() {
 // 用数据生成时间（而非访问者系统时钟）作为"现在"，保证所有人看到一致的范围
 function buildView() {
   const now = INDEX.generatedAt ? new Date(INDEX.generatedAt) : new Date();
-  const cutoff = new Date(now.getTime() - WINDOW_DAYS * 86400000);
-  VIEW = INDEX.versions.filter(v =>
-    SHOW_TYPES.has(v.type) &&
-    (v.type === "april_fools" || (v.releaseTime && new Date(v.releaseTime) >= cutoff)));
-  RANGE_INFO = { cutoff: cutoff.toISOString().slice(0, 10), shown: VIEW.length, total: INDEX.versions.length };
+  CUTOFF_MS = now.getTime() - WINDOW_DAYS * 86400000;
+  VIEW = INDEX.versions.slice();  // 全部版本都显示
+  const recent = VIEW.filter(v => isLocalData(v)).length;
+  RANGE_INFO = {
+    cutoff: new Date(CUTOFF_MS).toISOString().slice(0, 10),
+    recent, total: VIEW.length, online: VIEW.length - recent,
+  };
+}
+
+// 是否有仓库预生成数据：近一年的正式版/快照 + 全部愚人节版 → 仓库秒开；其余 → 标记无数据、在线下载
+function isLocalData(v) {
+  return v.type === "april_fools" || (v.releaseTime && new Date(v.releaseTime).getTime() >= CUTOFF_MS);
 }
 
 function renderRangeBar() {
   const r = RANGE_INFO;
-  $("#rangebar").innerHTML = `📅 版本列表仅展示<b>最近 1 年</b>（${r.cutoff} 起）内的正式版 / 快照，并始终保留全部愚人节版本：<b>${r.shown}</b> 个。` +
-    `全量 <b>${r.total}</b> 个历史版本的数据（拆包清单 / 文本内容）仍完整保存在 <a href="https://github.com/xiaowangdeqilin/minecraft-tracker/tree/main/data" target="_blank">仓库 data 目录 ↗</a>，可供后续分析使用。`;
+  $("#rangebar").innerHTML = `📅 全部 <b>${r.total}</b> 个版本均已列出：其中 <b>${r.recent}</b> 个（${r.cutoff} 起 + 全部愚人节版）有仓库预生成数据可秒开；` +
+    `其余 <b>${r.online}</b> 个标记为 <b>☁️ 无数据</b>——点击即由浏览器从 Mojang 官方 CDN 自动下载 jar 并现场解包查看（不经过本站服务器）。`;
 }
 
 function renderStats() {
@@ -277,17 +337,18 @@ function renderStats() {
   const tracked = VIEW.filter(v => v.tracked).length;
   const withContent = VIEW.filter(v => v.contents).length;
   const serverTracked = VIEW.filter(v => v.server).length;
+  const online = VIEW.filter(v => !isLocalData(v)).length;
   $("#stats").innerHTML = `
-    <div class="stat"><b>${VIEW.length}</b><span>近一年版本</span></div>
+    <div class="stat"><b>${VIEW.length}</b><span>版本总数</span></div>
     <div class="stat"><b>${t("release")}</b><span>正式版</span></div>
     <div class="stat"><b>${t("snapshot")}</b><span>快照</span></div>
     <div class="stat"><b>${t("april_fools")}</b><span>愚人节快照</span></div>
+    <div class="stat"><b>${online}</b><span>☁️ 需在线获取</span></div>
     <div class="stat"><b>${tracked}</b><span>客户端已拆包</span></div>
     <div class="stat"><b>${serverTracked}</b><span>服务端已拆包</span></div>
     <div class="stat"><b>${withContent}</b><span>可查看文件内容</span></div>
     <div class="stat"><b>${esc(INDEX.latest.release)}</b><span>最新正式版</span></div>
-    <div class="stat"><b>${esc(INDEX.latest.snapshot)}</b><span>最新快照</span></div>
-    <div class="stat"><b>${INDEX.count}</b><span>仓库全量版本</span></div>`;
+    <div class="stat"><b>${esc(INDEX.latest.snapshot)}</b><span>最新快照</span></div>`;
 }
 
 /* ---------- 分页 ---------- */
@@ -334,16 +395,23 @@ function renderTable() {
   if (!filtered.length) { tb.innerHTML = `<tr><td colspan="5" class="loading">没有匹配的版本</td></tr>`; return; }
   const size = pageSizeNum();
   const slice = filtered.slice((page - 1) * size, page * size);
-  tb.innerHTML = slice.map(v => `
+  tb.innerHTML = slice.map(v => {
+    const online = !isLocalData(v);
+    return `
     <tr>
       <td><input type="checkbox" data-id="${esc(v.id)}" ${selection.has(v.id) ? "checked" : ""}></td>
-      <td><b>${esc(v.id)}</b>${v.tracked ? '<span class="tag-tracked">已拆包</span>' : ""}${v.contents ? '<span class="tag-contents">含内容</span>' : ""}</td>
+      <td><b>${esc(v.id)}</b>${online
+        ? '<span class="tag-online">☁️ 无数据</span>'
+        : ((v.tracked ? '<span class="tag-tracked">已拆包</span>' : "") + (v.contents ? '<span class="tag-contents">含内容</span>' : ""))}</td>
       <td><span class="badge ${v.type}">${TYPE_ZH[v.type] || v.type}</span></td>
       <td>${fmtTime(v.releaseTime)}</td>
-      <td class="size">${v.tracked
-        ? `<button class="stbtn" title="点击查看 ${esc(v.id)} 详情" onclick="openDlg('view',['${esc(v.id)}'])">✅ 已拆包${v.server ? " 🖥 服务端" : ""}${v.contents ? " 📄 内容" : ""}</button>`
-        : `<button class="stbtn dim" title="点击查看 ${esc(v.id)} 元数据" onclick="openDlg('view',['${esc(v.id)}'])">仅元数据</button>`}</td>
-    </tr>`).join("");
+      <td class="size">${online
+        ? `<button class="stbtn" title="点击从 Mojang CDN 下载并在线解包" onclick="openDlg('view',['${esc(v.id)}'])">☁️ 无数据 · 点击在线下载</button>`
+        : (v.tracked
+          ? `<button class="stbtn" title="点击查看 ${esc(v.id)} 详情" onclick="openDlg('view',['${esc(v.id)}'])">✅ 已拆包${v.server ? " 🖥 服务端" : ""}${v.contents ? " 📄 内容" : ""}</button>`
+          : `<button class="stbtn dim" title="点击查看 ${esc(v.id)} 元数据" onclick="openDlg('view',['${esc(v.id)}'])">仅元数据</button>`)}</td>
+    </tr>`;
+  }).join("");
   tb.querySelectorAll("input[type=checkbox]").forEach(cb =>
     cb.addEventListener("change", () => { cb.checked ? selection.add(cb.dataset.id) : selection.delete(cb.dataset.id); updateBar(); }));
 }
@@ -389,13 +457,17 @@ async function openDlg(mode, ids) {
     if (ids.length !== 2) { alert("对比功能需要恰好选择 2 个版本"); return; }
   }
   dlg.showModal();
-  body.innerHTML = `<div class="loading">⏳ 正在加载版本数据…</div>`;
+  body.innerHTML = `<div class="loading" id="dlgLoading">⏳ 正在加载版本数据…</div>`;
+  dlProgress = (id, side, loaded, total) => {
+    const el = document.getElementById("dlgLoading");
+    if (el) el.textContent = `⬇️ 正在从 Mojang CDN 下载 ${id}（${side === "server" ? "服务端" : "客户端"}）jar：${fmtSize(loaded)} / ${fmtSize(total)}…`;
+  };
   try {
     if (mode === "view") await renderView(ids, body);
     else await renderCompare(ids, body);
   } catch (e) {
-    body.innerHTML = `<div class="hint">❌ 加载失败：${esc(e.message)}<br>该版本可能尚未拆包——请到仓库 Actions 页手动触发工作流并填入版本 ID 进行补拆。</div>`;
-  }
+    body.innerHTML = `<div class="hint">❌ 加载失败：${esc(e.message)}<br>在线下载需要能访问 piston-data.mojang.com；请检查网络后重试。</div>`;
+  } finally { dlProgress = null; }
 }
 
 async function openDlgSafe(mode) {
@@ -403,13 +475,17 @@ async function openDlgSafe(mode) {
   if (!dlg.open) dlg.showModal();
   const body = $("#dlgBody");
   const ids = dlgIds.length ? dlgIds : [...selection];
-  body.innerHTML = `<div class="loading">⏳ 正在加载版本数据…</div>`;
+  body.innerHTML = `<div class="loading" id="dlgLoading">⏳ 正在加载版本数据…</div>`;
+  dlProgress = (id, side, loaded, total) => {
+    const el = document.getElementById("dlgLoading");
+    if (el) el.textContent = `⬇️ 正在从 Mojang CDN 下载 ${id}（${side === "server" ? "服务端" : "客户端"}）jar：${fmtSize(loaded)} / ${fmtSize(total)}…`;
+  };
   try {
     if (mode === "view") await renderView(ids, body);
     else await renderCompare(ids, body);
   } catch (e) {
     body.innerHTML = `<div class="hint">❌ 加载失败：${esc(e.message)}</div>`;
-  }
+  } finally { dlProgress = null; }
 }
 
 async function renderView(ids, body) {
@@ -420,10 +496,12 @@ async function renderView(ids, body) {
     try {
       const L = await loadListing(id);
       const other = L.other || L.server;
+      const sha = L.client.sha1 || "";
       extra = `<dt>文件数</dt><dd>${L.fileCount}</dd><dt>解压后</dt><dd>${fmtSize(L.totalUncompressed)}</dd>
-               <dt>jar 大小</dt><dd>${fmtSize(L.client.size)}</dd><dt>SHA1</dt><dd title="${L.client.sha1}">${L.client.sha1.slice(0,12)}…</dd>` +
+               <dt>jar 大小</dt><dd>${fmtSize(L.client.size)}</dd>${sha ? `<dt>SHA1</dt><dd title="${sha}">${sha.slice(0,12)}…</dd>` : ""}` +
                (other && other.size ? `<dt>对端 jar 大小</dt><dd>${fmtSize(other.size)}</dd>` : "") +
-               (L.hasContents ? `<dt>文本内容</dt><dd>✅ 已收录</dd>` : "");
+               (L.hasContents ? `<dt>文本内容</dt><dd>✅ 已收录</dd>` : "") +
+               (L.online ? `<dt>数据来源</dt><dd style="color:var(--accent)">☁️ 浏览器实时下载解包</dd>` : "");
     } catch { extra = `<dt>状态</dt><dd>未拆包（仅元数据）</dd>`; }
     cards.push(`<div class="card"><h3>${esc(id)} <span class="badge ${v.type}">${TYPE_ZH[v.type]}</span></h3>
       <dl><dt>发布时间</dt><dd>${fmtTime(v.releaseTime)}</dd>${extra}</dl>
@@ -462,9 +540,6 @@ function switchSide(id, side) {
 
 const CHUNK = 800;
 const shown = {}; // `${side}:${id}` -> 当前渲染数量
-function listingCacheKey(id, side) {
-  return `data/versions/${encodeURIComponent(id)}${side === "server" ? ".server" : ""}.json.gz`;
-}
 function renderFileRows(id, start, n, side = viewSide[id] || "client") {
   const L = listCache[listingCacheKey(id, side)];
   if (!L) return "";
@@ -598,12 +673,15 @@ function parseZip(u8) {
   for (let k = 0; k < count; k++) {
     if (dv.getUint32(p, true) !== 0x02014b50) break;
     const method = dv.getUint16(p+10, true);
+    const crc = dv.getUint32(p+16, true) >>> 0;
     const compSize = dv.getUint32(p+20, true) >>> 0;
+    const uncompSize = dv.getUint32(p+24, true) >>> 0;
+    const dt = [dv.getUint16(p+12, true), dv.getUint16(p+14, true)]; // mod time, mod date
     const nameLen = dv.getUint16(p+28, true), extraLen = dv.getUint16(p+30, true), cmtLen = dv.getUint16(p+32, true);
     const localOff = (dv.getUint32(p+42, true) >>> 0) + delta;
     const name = td.decode(u8.subarray(p+46, p+46+nameLen));
     const nameLen2 = dv.getUint16(localOff+26, true), extraLen2 = dv.getUint16(localOff+28, true);
-    map.set(name, { method, compSize, dataOff: localOff + 30 + nameLen2 + extraLen2 });
+    map.set(name, { method, crc, compSize, uncompSize, dt, dataOff: localOff + 30 + nameLen2 + extraLen2 });
     p += 46 + nameLen + extraLen + cmtLen;
   }
   return map;
